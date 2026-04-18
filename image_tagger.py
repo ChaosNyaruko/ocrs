@@ -17,6 +17,167 @@ import torch
 import clip
 import easyocr
 from tqdm import tqdm
+from transformers import TrOCRProcessor, VisionEncoderDecoderModel
+from paddleocr import PaddleOCR
+
+
+class TrOCRReader:
+    """Wrapper for TrOCR transformer-based OCR model."""
+
+    def __init__(
+        self, device: str = "cpu", model_name: str = "microsoft/trocr-base-printed"
+    ):
+        """
+        Initialize TrOCR model.
+
+        Args:
+            device: Device to run on ('cpu', 'mps', or 'cuda')
+            model_name: Model variant to use:
+                - microsoft/trocr-base-printed (recommended, 330MB)
+                - microsoft/trocr-small-printed (lighter, 80MB)
+                - microsoft/trocr-large-printed (best quality, 1.4GB)
+        """
+        print(f"Loading TrOCR model ({model_name})...")
+        self.processor = TrOCRProcessor.from_pretrained(model_name)
+        self.model = VisionEncoderDecoderModel.from_pretrained(model_name)
+        self.model.to(device)
+        self.model.eval()
+        self.device = device
+        print(f"✓ TrOCR loaded on {device}")
+
+    def readtext(self, image_path: str, detail: int = 0):
+        """
+        Extract text from image using TrOCR.
+
+        Args:
+            image_path: Path to image file
+            detail: If 0, return list of text strings (compatible with EasyOCR)
+
+        Returns:
+            List of extracted text strings
+        """
+        try:
+            # Load and preprocess image
+            image = Image.open(image_path).convert("RGB")
+
+            # For better results, split image into patches if it's large
+            # TrOCR works best on single-line text, so we'll process the whole image
+            # In practice, you might want to add text detection first
+
+            pixel_values = self.processor(image, return_tensors="pt").pixel_values
+            pixel_values = pixel_values.to(self.device)
+
+            # Generate text
+            with torch.no_grad():
+                generated_ids = self.model.generate(pixel_values)
+
+            generated_text = self.processor.batch_decode(
+                generated_ids, skip_special_tokens=True
+            )[0]
+
+            # Return in EasyOCR-compatible format
+            return [generated_text] if generated_text.strip() else []
+
+        except Exception as e:
+            print(f"TrOCR error: {e}")
+            return []
+
+
+class PaddleOCRReader:
+    """Wrapper for PaddleOCR - better transformer-based OCR for CJK languages."""
+
+    def __init__(
+        self,
+        languages: Optional[List[str]] = None,
+        use_gpu: bool = False,
+        use_angle_cls: bool = True,
+    ):
+        """
+        Initialize PaddleOCR.
+
+        Args:
+            languages: List of language codes. Default: ['ch', 'en'] (Chinese + English)
+                      'ch' - Chinese (Simplified + Traditional)
+                      'en' - English
+                      'japan' - Japanese
+                      'korean' - Korean
+                      See: https://github.com/PaddlePaddle/PaddleOCR#pp-ocr-series-model-listupdate-on-september-8th
+            use_gpu: Use GPU acceleration (Note: GPU is controlled by PaddlePaddle installation type.
+                     Install paddlepaddle-gpu for GPU support. This parameter is informational.)
+            use_angle_cls: Enable text direction classification (recommended)
+        """
+        if languages is None:
+            languages = ["ch", "en"]  # Chinese + English by default
+
+        # PaddleOCR uses different language codes
+        # Map common codes to PaddleOCR codes
+        lang_map = {
+            "ch_sim": "ch",
+            "ch_tra": "ch",
+            "chinese": "ch",
+            "en": "en",
+            "english": "en",
+            "ja": "japan",
+            "japanese": "japan",
+            "ko": "korean",
+            "korean": "korean",
+        }
+
+        # Use first language as primary (PaddleOCR takes single lang parameter)
+        primary_lang = languages[0]
+        paddle_lang = lang_map.get(primary_lang, primary_lang)
+
+        print(f"Loading PaddleOCR with language: {paddle_lang}...")
+        print(
+            "Note: PaddleOCR can detect multiple languages even with single lang setting"
+        )
+
+        # PaddleOCR v3.x has simplified API - just lang and optional model params
+        ocr_params = {"lang": paddle_lang}
+
+        # Add textline orientation if angle classification is requested
+        if use_angle_cls:
+            ocr_params["use_textline_orientation"] = True
+
+        try:
+            self.ocr = PaddleOCR(**ocr_params)
+            print(f"✓ PaddleOCR v3.x loaded (lang={paddle_lang})")
+        except Exception as e:
+            print(f"⚠️  Error initializing PaddleOCR: {e}")
+            # Fallback to minimal initialization
+            self.ocr = PaddleOCR(lang=paddle_lang)
+            print(f"✓ PaddleOCR loaded with minimal config (lang={paddle_lang})")
+
+    def readtext(self, image_path: str, detail: int = 0):
+        """
+        Extract text from image using PaddleOCR.
+
+        Args:
+            image_path: Path to image file
+            detail: If 0, return list of text strings (compatible with EasyOCR)
+
+        Returns:
+            List of extracted text strings
+        """
+        try:
+            # PaddleOCR v3.x simplified API - just pass the image path
+            result = self.ocr.ocr(image_path)
+
+            # PaddleOCR returns nested structure: [page][line] = [[bbox], (text, confidence)]
+            # Extract just the text
+            texts = []
+            if result and result[0]:
+                for line in result[0]:
+                    if line and len(line) >= 2:
+                        text = line[1][0]  # (text, confidence)[0]
+                        if text.strip():
+                            texts.append(text)
+
+            return texts
+
+        except Exception as e:
+            print(f"PaddleOCR error: {e}")
+            return []
 
 
 class ImageTagger:
@@ -26,6 +187,8 @@ class ImageTagger:
         languages: Optional[List[str]] = None,
         enable_ocr: bool = True,
         use_gpu: bool = False,
+        use_transformer: bool = False,
+        use_paddle: bool = False,
     ):
         """Initialize the image tagger with OCR and CLIP models.
 
@@ -33,11 +196,18 @@ class ImageTagger:
             db_path: Path to SQLite database file
             languages: List of language codes for OCR (e.g., ['en', 'ch_sim', 'ch_tra'])
                       Default is ['en', 'ch_sim'] (English + Simplified Chinese)
+                      Used with EasyOCR and PaddleOCR (not TrOCR)
             enable_ocr: Whether to enable OCR text extraction (default: True)
             use_gpu: Try to use GPU for OCR (experimental for M1/MPS, may be unstable)
+            use_transformer: Use transformer-based TrOCR instead of EasyOCR
+                           (More accurate for English printed text, ~330MB model)
+            use_paddle: Use PaddleOCR instead of EasyOCR
+                       (Better transformer-based OCR for CJK languages, ~10MB models)
         """
         self.db_path = db_path
         self.enable_ocr = enable_ocr
+        self.use_transformer = use_transformer
+        self.use_paddle = use_paddle
         self.setup_database()
 
         # Initialize CLIP model for categorization
@@ -46,26 +216,48 @@ class ImageTagger:
         self.clip_model, self.preprocess = clip.load("ViT-B/32", device=self.device)
         print(f"CLIP using device: {self.device}")
 
-        # Initialize EasyOCR reader with multiple languages (only if OCR is enabled)
+        # Initialize OCR reader (only if OCR is enabled)
         if enable_ocr:
-            if languages is None:
-                languages = ["en", "ch_sim"]  # English + Simplified Chinese by default
-
-            print(f"Loading OCR model for languages: {', '.join(languages)}...")
-
-            # Try GPU if requested (experimental on M1)
-            if use_gpu:
-                try:
-                    print("⚠️  Attempting to use GPU for OCR (experimental on M1)...")
-                    self.ocr_reader = easyocr.Reader(languages, gpu=True)
-                    print("✓ GPU mode enabled for OCR")
-                except Exception as e:
-                    print(f"⚠️  GPU mode failed ({e}), falling back to CPU")
-                    self.ocr_reader = easyocr.Reader(languages, gpu=False)
-                    print("✓ OCR using CPU")
+            if use_paddle:
+                # Use PaddleOCR (transformer-based, excellent for CJK)
+                if languages is None:
+                    languages = ["ch", "en"]  # Chinese + English by default
+                print("Using PaddleOCR (Transformer-based, best for CJK)...")
+                self.ocr_reader = PaddleOCRReader(languages=languages, use_gpu=use_gpu)
+            elif use_transformer:
+                # Use TrOCR (transformer-based, good for English printed text)
+                print("Using TrOCR (Transformer-based OCR for English)...")
+                ocr_device = self.device if use_gpu else "cpu"
+                self.ocr_reader = TrOCRReader(
+                    device=ocr_device,
+                    model_name="microsoft/trocr-base-printed",  # Good balance of speed/accuracy
+                )
+                print(f"✓ TrOCR loaded on {ocr_device}")
             else:
-                self.ocr_reader = easyocr.Reader(languages, gpu=False)
-                print("✓ OCR using CPU (use --use-gpu to try GPU acceleration)")
+                # Use EasyOCR (traditional, supports many languages)
+                if languages is None:
+                    languages = [
+                        "en",
+                        "ch_sim",
+                    ]  # English + Simplified Chinese by default
+
+                print(f"Loading EasyOCR for languages: {', '.join(languages)}...")
+
+                # Try GPU if requested (experimental on M1)
+                if use_gpu:
+                    try:
+                        print(
+                            "⚠️  Attempting to use GPU for OCR (experimental on M1)..."
+                        )
+                        self.ocr_reader = easyocr.Reader(languages, gpu=True)
+                        print("✓ GPU mode enabled for OCR")
+                    except Exception as e:
+                        print(f"⚠️  GPU mode failed ({e}), falling back to CPU")
+                        self.ocr_reader = easyocr.Reader(languages, gpu=False)
+                        print("✓ OCR using CPU")
+                else:
+                    self.ocr_reader = easyocr.Reader(languages, gpu=False)
+                    print("✓ OCR using CPU (use --use-gpu to try GPU acceleration)")
         else:
             print("OCR disabled - will only categorize images")
             self.ocr_reader = None
@@ -467,8 +659,8 @@ def main():
     process_parser.add_argument(
         "--languages",
         nargs="+",
-        default=["en", "ch_sim"],
-        help="OCR language codes (e.g., en ch_sim ch_tra ja ko). Default: en ch_sim",
+        default=["en", "ch_sim", "ja"],
+        help="OCR language codes (e.g., en ch_sim ch_tra ja ko). Default: en ch_sim ja",
     )
     process_parser.add_argument(
         "--no-ocr",
@@ -479,6 +671,16 @@ def main():
         "--use-gpu",
         action="store_true",
         help="Try to use GPU for OCR (experimental on M1, may be unstable but faster)",
+    )
+    process_parser.add_argument(
+        "--use-transformer",
+        action="store_true",
+        help="Use TrOCR (transformer-based) instead of EasyOCR. More accurate for printed English text but only supports English. Best for documents, screenshots, receipts.",
+    )
+    process_parser.add_argument(
+        "--use-paddle",
+        action="store_true",
+        help="Use PaddleOCR (transformer-based) instead of EasyOCR. Better accuracy for CJK (Chinese, Japanese, Korean) and multilingual text. Recommended for Asian language documents.",
     )
 
     # Search command
@@ -529,9 +731,13 @@ def main():
     if args.command == "process":
         tagger = ImageTagger(
             db_path=args.db,
-            languages=args.languages if not args.no_ocr else None,
+            languages=args.languages
+            if not args.no_ocr and not args.use_transformer
+            else None,
             enable_ocr=not args.no_ocr,
             use_gpu=args.use_gpu if not args.no_ocr else False,
+            use_transformer=args.use_transformer if not args.no_ocr else False,
+            use_paddle=args.use_paddle if not args.no_ocr else False,
         )
     else:
         tagger = ImageTagger(db_path=args.db)

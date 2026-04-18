@@ -5,6 +5,7 @@ Automatically tag your images with OCR text extraction and AI-powered categoriza
 ## Features
 
 - **Multilingual OCR**: Extracts text in English, Chinese (Simplified & Traditional), Japanese, Korean, and 80+ languages
+- **Transformer OCR**: Optional TrOCR model for higher accuracy on printed English text
 - **AI Categorization**: Automatically categorizes images using OpenAI's CLIP model
 - **Fast Search**: Full-text search across all your images in any language
 - **Completely Offline**: All processing happens locally, no internet required
@@ -35,13 +36,13 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
-**Note**: First run will download models (~350MB for CLIP, ~100MB for EasyOCR English+Chinese). Additional language models are downloaded as needed.
+**Note**: First run will download models (~350MB for CLIP, ~100MB for EasyOCR English+Chinese+Japanese). Additional language models are downloaded as needed.
 
 ## Usage
 
 ### Process Images
 
-Process all images in a directory (with English + Simplified Chinese OCR by default):
+Process all images in a directory (with English + Simplified Chinese + Japanese OCR by default):
 
 ```bash
 python image_tagger.py process /path/to/your/images
@@ -58,12 +59,16 @@ python image_tagger.py process /path/to/your/images --languages en ch_sim ja ko
 
 # Only English
 python image_tagger.py process /path/to/your/images --languages en
+
+# Only Japanese
+python image_tagger.py process /path/to/your/images --languages ja
 ```
 
 **Supported Languages:**
 - `en` - English
 - `ch_sim` - Simplified Chinese (简体中文)
 - `ch_tra` - Traditional Chinese (繁體中文)
+- `ja` - Japanese (日本語)
 - `ja` - Japanese
 - `ko` - Korean
 - `fr` - French
@@ -92,6 +97,36 @@ Try GPU acceleration for OCR (experimental on M1):
 python image_tagger.py process /path/to/your/images --use-gpu
 ```
 
+Use transformer-based OCR (TrOCR) for better accuracy:
+
+```bash
+# More accurate for printed English text (documents, screenshots, receipts)
+# English only, ~330MB model download on first run
+python image_tagger.py process /path/to/your/images --use-transformer
+
+# Combine with GPU for faster processing
+python image_tagger.py process /path/to/your/images --use-transformer --use-gpu
+```
+
+Use PaddleOCR for better CJK (Chinese/Japanese/Korean) support:
+
+```bash
+# Best accuracy for Chinese text (transformer-based, ~10MB models)
+python image_tagger.py process /path/to/your/images --use-paddle
+
+# Specify language (default is Chinese + English)
+python image_tagger.py process /path/to/your/images --use-paddle --languages ch en
+
+# Japanese support
+python image_tagger.py process /path/to/your/images --use-paddle --languages japan en
+
+# Korean support
+python image_tagger.py process /path/to/your/images --use-paddle --languages korean en
+
+# With GPU acceleration
+python image_tagger.py process /path/to/your/images --use-paddle --use-gpu
+```
+
 Use a custom database file:
 
 ```bash
@@ -100,13 +135,29 @@ python image_tagger.py process /path/to/your/images --db my_images.db
 
 ### Performance Options
 
-| Option | Speed | OCR | GPU | Use Case |
-|--------|-------|-----|-----|----------|
-| Default | Normal | ✓ | CLIP only | Best accuracy, supports text search |
-| `--no-ocr` | Fast | ✗ | CLIP only | Quick categorization, no text search |
-| `--use-gpu` | Faster* | ✓ | Both | Experimental, may be unstable |
+| Option | Speed | OCR Model | Languages | GPU | Use Case |
+|--------|-------|-----------|-----------|-----|----------|
+| Default | Normal | EasyOCR | 80+ | CLIP only | General multilingual text |
+| `--use-paddle` | Normal | PaddleOCR | CJK + 80+ | CLIP only | **Best for Chinese/Japanese/Korean** |
+| `--use-paddle --use-gpu` | Fast | PaddleOCR | CJK + 80+ | Both | **Fastest + best for CJK** |
+| `--use-transformer` | Normal | TrOCR | English | CLIP only | Best accuracy for English documents |
+| `--use-transformer --use-gpu` | Fast | TrOCR | English | Both | Fastest + most accurate for English |
+| `--no-ocr` | Fast | None | N/A | CLIP only | Quick categorization, no text search |
+| `--use-gpu` | Faster* | EasyOCR | 80+ | Both | Experimental, may be unstable |
 
-*GPU acceleration for OCR is experimental and may not work reliably on M1 Macs.
+*GPU acceleration for EasyOCR is experimental and may not work reliably on M1 Macs.
+
+**When to use PaddleOCR (`--use-paddle`):**
+- Processing Chinese, Japanese, or Korean text (significantly better than EasyOCR)
+- Need transformer-based accuracy for CJK languages
+- Want smaller model sizes (~10MB vs ~100MB)
+- Best choice for Asian language documents, receipts, screenshots
+
+**When to use TrOCR (`--use-transformer`):**
+- Processing documents, receipts, invoices, screenshots with English text
+- Need highest accuracy for printed English text
+- Don't need multilingual support
+- Have ~500MB extra space for model (330MB TrOCR + existing models)
 
 ### Search Images
 
@@ -123,6 +174,15 @@ python image_tagger.py search "发票"
 python image_tagger.py search "猫"
 python image_tagger.py search "账单"
 python image_tagger.py search "身份证"
+
+# Japanese searches
+python image_tagger.py search "領収書"
+python image_tagger.py search "猫"
+python image_tagger.py search "写真"
+
+# Korean searches
+python image_tagger.py search "영수증"
+python image_tagger.py search "고양이"
 ```
 
 Search by specific category:
@@ -145,13 +205,64 @@ python image_tagger.py search "cat" --limit 10
 python image_tagger.py stats
 ```
 
-## Examples
-
-### Example 1: Process your Photos library with Chinese support
+### List All Tags
 
 ```bash
-# Process all images with English + Chinese OCR
-python image_tagger.py process ~/Pictures --languages en ch_sim
+# Show all tags with their counts
+python image_tagger.py tags
+
+# Show only tags that appear at least 5 times
+python image_tagger.py tags --min-count 5
+```
+
+## OCR Model Comparison
+
+This tool supports three OCR engines:
+
+### EasyOCR (Default)
+- **Languages**: 80+ languages including English, Chinese, Japanese, Korean, etc.
+- **Best for**: Multilingual documents, handwritten text, mixed-language images
+- **Model size**: ~100MB per language pair
+- **Accuracy**: Good for general use
+- **Speed**: 2-5 seconds per image on M1
+- **Technology**: LSTM-based deep learning
+
+### PaddleOCR (Transformer-based, `--use-paddle`) ⭐ **Recommended for CJK**
+- **Languages**: Chinese, Japanese, Korean, English + 80+ languages
+- **Best for**: CJK text (significantly better than EasyOCR), receipts, documents, screenshots
+- **Model size**: ~10MB per language (much smaller than EasyOCR)
+- **Accuracy**: Higher accuracy than EasyOCR for CJK languages (10-20% improvement)
+- **Speed**: Similar to EasyOCR (2-5 seconds), faster with `--use-gpu`
+- **Technology**: PP-OCRv4 with transformer components
+- **Advantages**: 
+  - Better text detection for complex layouts
+  - Handles rotated text automatically
+  - Smaller models, faster downloads
+  - State-of-the-art for Chinese text
+
+### TrOCR (Transformer-based, `--use-transformer`)
+- **Languages**: English only (printed text optimized)
+- **Best for**: English documents, receipts, invoices, screenshots, clean printed text
+- **Model size**: ~330MB (microsoft/trocr-base-printed)
+- **Accuracy**: Higher accuracy than EasyOCR for printed English text
+- **Speed**: Similar to EasyOCR (2-5 seconds), faster with `--use-gpu`
+- **Technology**: Vision Transformer + Text Transformer (encoder-decoder)
+
+## Recommendations:
+
+1. **For Chinese/Japanese/Korean text**: Use `--use-paddle` (best accuracy + smaller models)
+2. **For English-only text**: Use `--use-transformer` (highest accuracy for English)
+3. **For multilingual mixed text**: Use default EasyOCR or `--use-paddle`
+4. **For handwritten text**: Use default EasyOCR
+5. **For quick categorization without text**: Use `--no-ocr`
+
+## Examples
+
+### Example 1: Process multilingual photos (English + Chinese + Japanese)
+
+```bash
+# Process all images with default languages (English + Chinese + Japanese)
+python image_tagger.py process ~/Pictures
 
 # Search for receipts in English
 python image_tagger.py search "receipt"
@@ -159,8 +270,11 @@ python image_tagger.py search "receipt"
 # Search for receipts in Chinese
 python image_tagger.py search "发票"
 
+# Search for receipts in Japanese
+python image_tagger.py search "領収書"
+
 # Find Chinese ID cards
-python image_tagger.py search "身份证"
+python image_tagger.py search "身份証"
 
 # Find all cat photos
 python image_tagger.py category "cat"

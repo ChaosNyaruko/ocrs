@@ -5,4 +5,7 @@ regex
 tqdm
 pillow>=9.0.0
 easyocr>=1.7.0
+transformers>=4.30.0
+paddlepaddle>=3.0.0
+paddleocr>=3.0.0
 git+https://github.com/openai/CLIP.git
